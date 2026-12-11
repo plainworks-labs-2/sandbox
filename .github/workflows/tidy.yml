@@ -1,9 +1,6 @@
 name: tidy
 
-# Runs delete themselves: when a `run` workflow finishes, this deletes
-# that run, then deletes its own earlier completed runs. The Actions tab
-# stays empty (at most the latest tidy run), so a public repo shows no
-# run history, timing, or counts for anyone browsing later.
+# Deletes each successful run of run.yml, then its own earlier runs.
 
 on:
   workflow_run:
@@ -15,6 +12,7 @@ permissions:
 
 jobs:
   tidy:
+    if: github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
