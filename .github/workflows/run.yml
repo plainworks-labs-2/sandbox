@@ -79,8 +79,8 @@ jobs:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
         run: |
-          scripts/post-status.sh "$BACKEND_CONTEXT" pending "running; run $RUN"
-          scripts/post-status.sh "$FRONTEND_CONTEXT" pending "running; run $RUN"
+          bash scripts/post-status.sh "$BACKEND_CONTEXT" pending "running; run $RUN"
+          bash scripts/post-status.sh "$FRONTEND_CONTEXT" pending "running; run $RUN"
 
   backend:
     name: backend shard ${{ matrix.shard }}
@@ -148,7 +148,7 @@ jobs:
           SPRING_DATASOURCE_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
         run: |
           set +e
-          ../.builder/scripts/backend-shard.sh "${{ matrix.shard }}" "$SHARD_COUNT" > "$RUNNER_TEMP/backend-output.log" 2>&1
+          bash ../.builder/scripts/backend-shard.sh "${{ matrix.shard }}" "$SHARD_COUNT" > "$RUNNER_TEMP/backend-output.log" 2>&1
           code=$?
           grep -E "^\[(INFO|ERROR|WARNING)\] Tests run:|^Tests run:" "$RUNNER_TEMP/backend-output.log" | tail -1 || true
           echo "backend shard ${{ matrix.shard }} finished with exit code $code"
@@ -257,15 +257,15 @@ jobs:
           BACKEND_RESULT: ${{ needs.backend.result }}
           FRONTEND_RESULT: ${{ needs.frontend.result }}
         run: |
-          scripts/post-status.sh "$BACKEND_CONTEXT" "$BACKEND_RESULT" "$BACKEND_RESULT; run $RUN"
-          scripts/post-status.sh "$FRONTEND_CONTEXT" "$FRONTEND_RESULT" "$FRONTEND_RESULT; run $RUN"
+          bash scripts/post-status.sh "$BACKEND_CONTEXT" "$BACKEND_RESULT" "$BACKEND_RESULT; run $RUN"
+          bash scripts/post-status.sh "$FRONTEND_CONTEXT" "$FRONTEND_RESULT" "$FRONTEND_RESULT; run $RUN"
           failed=0
           for suite in backend frontend; do
             if [ "$suite" = backend ]; then result="$BACKEND_RESULT"; else result="$FRONTEND_RESULT"; fi
             if [ "$result" != "success" ]; then
               failed=1
               printf '%s suite result: %s (caller run %s)\n' "$suite" "$result" "$RUN" > "$RUNNER_TEMP/$suite-result.txt"
-              GH_TOKEN="$ISSUES_TOKEN" scripts/report-failure.sh "$suite" all "$RUNNER_TEMP/$suite-result.txt" || true
+              GH_TOKEN="$ISSUES_TOKEN" bash scripts/report-failure.sh "$suite" all "$RUNNER_TEMP/$suite-result.txt" || true
             fi
           done
           if [ "$failed" -ne 0 ]; then
