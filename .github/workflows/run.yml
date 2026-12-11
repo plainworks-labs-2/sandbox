@@ -201,6 +201,7 @@ jobs:
           npm test -- --ci --maxWorkers=2 --shard=$(( ${{ matrix.shard }} + 1 ))/${{ env.SHARD_COUNT }} > "$RUNNER_TEMP/frontend-output.log" 2>&1
           code=$?
           grep -E "^Tests:" "$RUNNER_TEMP/frontend-output.log" | tail -1 || true
+          [ "$code" -ne 0 ] && { grep -E "^\s+● " "$RUNNER_TEMP/frontend-output.log" | sort -u | head -10 || true; }
           echo "frontend shard ${{ matrix.shard }} finished with exit code $code"
           exit "$code"
 
