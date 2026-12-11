@@ -1,0 +1,275 @@
+name: run
+
+# Bridge runner: tests a private source repo's backend + frontend suites,
+# sharded across this org's runners, and reports the result back to the
+# source commit as the org/backend-test and org/frontend-test statuses.
+#
+# This repo is PUBLIC (so standard runners are free) and holds NONE of the
+# private project's code. Because its Actions logs are public too, the
+# jobs are QUIET by design:
+#   - The private repo's name lives in a SECRET (SOURCE_REPO), so GitHub
+#     masks it in logs and it never appears in these files.
+#   - The commit sha and the caller's run id are masked with ::add-mask::.
+#   - Test output is captured to a file on the runner and never printed.
+#     The public log shows only a one-line count summary per shard.
+#   - On failure, details are filed as an issue in the PRIVATE repo
+#     (where only its owner can read them), never printed here.
+#   - No artifacts are uploaded, and statuses are posted with NO
+#     target_url, so the source commit never links back to these runs.
+#   - Finished runs delete themselves (see tidy.yml).
+#
+# Started ONLY by repository_dispatch (event type bridge-test) from the
+# source repo, using a GitHub App token. Never add pull_request/push or
+# workflow_dispatch triggers: fork/manual runs must never get near the
+# secrets.
+#
+# Token discipline (per the bridge design):
+#   - The check and report jobs mint short-lived GitHub App tokens scoped
+#     to the source repo and ONE permission each (statuses, or issues).
+#   - The shard jobs, which run the source's code, get NO write token.
+#     They only hold the read-only deploy key, and only because they
+#     declare the build-host environment (SOURCE_KEY is an environment
+#     secret there, not a repo secret).
+
+on:
+  repository_dispatch:
+    types: [bridge-test]
+
+permissions:
+  contents: read
+
+env:
+  BACKEND_CONTEXT: org/backend-test
+  FRONTEND_CONTEXT: org/frontend-test
+  SHARD_COUNT: "3"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      run: ${{ steps.check.outputs.run }}
+      owner: ${{ steps.check.outputs.owner }}
+      name: ${{ steps.check.outputs.name }}
+    steps:
+      - name: Check
+        id: check
+        env:
+          SOURCE: ${{ secrets.SOURCE_REPO }}
+          REPO: ${{ github.event.client_payload.repository }}
+          SHA: ${{ github.event.client_payload.sha }}
+          RUN: ${{ github.event.client_payload.run }}
+          SHARD: ${{ github.event.client_payload.shard }}
+        run: |
+          echo "::add-mask::$SHA"
+          echo "::add-mask::$RUN"
+          [ "$REPO" = "$SOURCE" ] || { echo "::error::bad payload"; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad payload"; exit 1; }
+          [[ "$RUN" =~ ^[0-9]{1,20}/[0-9]{1,4}$ ]] || { echo "::error::bad payload"; exit 1; }
+          [ "$SHARD" = "all" ] || { echo "::error::bad payload"; exit 1; }
+          { echo "sha=$SHA"; echo "run=$RUN"; echo "owner=${SOURCE%/*}"; echo "name=${SOURCE#*/}"; } >> "$GITHUB_OUTPUT"
+
+      - name: Check out this repo (for the status script)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Token
+        id: token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.BRIDGE_APP_ID }}
+          private-key: ${{ secrets.BRIDGE_APP_PRIVATE_KEY }}
+          owner: ${{ steps.check.outputs.owner }}
+          repositories: ${{ steps.check.outputs.name }}
+          permission-statuses: write
+
+      - name: Pending
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_SHA: ${{ steps.check.outputs.sha }}
+          RUN: ${{ steps.check.outputs.run }}
+        run: |
+          scripts/post-status.sh "$BACKEND_CONTEXT" pending "running; run $RUN"
+          scripts/post-status.sh "$FRONTEND_CONTEXT" pending "running; run $RUN"
+
+  backend:
+    name: backend shard ${{ matrix.shard }}
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: build-host
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: ${{ secrets.CI_POSTGRES_DB }}
+          POSTGRES_USER: ${{ secrets.CI_POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Check out the private source at the requested commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ needs.check.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+
+      - name: Check out this repo (for the scripts)
+        uses: actions/checkout@v4
+        with:
+          path: .builder
+          persist-credentials: false
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+
+      - name: Generate CI test JWT secret
+        run: echo "JWT_SECRET=$(openssl rand -base64 64 | tr -d '\n')" >> "$GITHUB_ENV"
+
+      # Quiet: full Maven output goes to a file on the runner. Only the
+      # aggregate "Tests run:" line is printed. This job holds no write
+      # token, so it cannot file or post anything itself.
+      - name: Work
+        working-directory: backend
+        env:
+          SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/${{ secrets.CI_POSTGRES_DB }}
+          SPRING_DATASOURCE_USERNAME: ${{ secrets.CI_POSTGRES_USER }}
+          SPRING_DATASOURCE_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
+        run: |
+          set +e
+          ../.builder/scripts/backend-shard.sh "${{ matrix.shard }}" "$SHARD_COUNT" > "$RUNNER_TEMP/backend-output.log" 2>&1
+          code=$?
+          grep -E "^\[INFO\] Tests run:|^Tests run:" "$RUNNER_TEMP/backend-output.log" | tail -1 || true
+          echo "backend shard ${{ matrix.shard }} finished with exit code $code"
+          exit "$code"
+
+  frontend:
+    name: frontend shard ${{ matrix.shard }}
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: build-host
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - name: Check out the private source at the requested commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ needs.check.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies (quiet)
+        working-directory: frontend
+        run: npm ci --loglevel=error
+
+      # Jest shards are 1-indexed: shard 0 here is --shard=1/N in Jest.
+      # Quiet: full Jest output goes to a file; only the "Tests:" summary
+      # line is printed. No write token in this job either.
+      - name: Work
+        working-directory: frontend
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          set +e
+          npm test -- --ci --maxWorkers=2 --shard=$(( ${{ matrix.shard }} + 1 ))/${{ env.SHARD_COUNT }} > "$RUNNER_TEMP/frontend-output.log" 2>&1
+          code=$?
+          grep -E "^Tests:" "$RUNNER_TEMP/frontend-output.log" | tail -1 || true
+          echo "frontend shard ${{ matrix.shard }} finished with exit code $code"
+          exit "$code"
+
+  report:
+    needs: [check, backend, frontend]
+    if: always() && needs.check.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out this repo (for the scripts)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Token
+        id: token-statuses
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.BRIDGE_APP_ID }}
+          private-key: ${{ secrets.BRIDGE_APP_PRIVATE_KEY }}
+          owner: ${{ needs.check.outputs.owner }}
+          repositories: ${{ needs.check.outputs.name }}
+          permission-statuses: write
+
+      - name: Token for issues
+        id: token-issues
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.BRIDGE_APP_ID }}
+          private-key: ${{ secrets.BRIDGE_APP_PRIVATE_KEY }}
+          owner: ${{ needs.check.outputs.owner }}
+          repositories: ${{ needs.check.outputs.name }}
+          permission-issues: write
+
+      # Each suite reports its OWN real result: a backend failure never
+      # drags the frontend status down with it, and the descriptions end
+      # with the caller's run id so the source side can tell its own
+      # result apart from a stale or foreign one. No target_url.
+      - name: Result
+        env:
+          GH_TOKEN: ${{ steps.token-statuses.outputs.token }}
+          ISSUES_TOKEN: ${{ steps.token-issues.outputs.token }}
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_SHA: ${{ needs.check.outputs.sha }}
+          TEST_SHA: ${{ needs.check.outputs.sha }}
+          RUN: ${{ needs.check.outputs.run }}
+          BACKEND_RESULT: ${{ needs.backend.result }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+        run: |
+          echo "::add-mask::$SOURCE_SHA"
+          echo "::add-mask::$RUN"
+          scripts/post-status.sh "$BACKEND_CONTEXT" "$BACKEND_RESULT" "$BACKEND_RESULT; run $RUN"
+          scripts/post-status.sh "$FRONTEND_CONTEXT" "$FRONTEND_RESULT" "$FRONTEND_RESULT; run $RUN"
+          # Failure details go to a private issue in the source repo.
+          # The shard jobs hold no write token and their logs never leave
+          # the runner, so the report job files what it knows: which
+          # suite failed, for which commit and caller run.
+          failed=0
+          for suite in backend frontend; do
+            if [ "$suite" = backend ]; then result="$BACKEND_RESULT"; else result="$FRONTEND_RESULT"; fi
+            if [ "$result" != "success" ]; then
+              failed=1
+              printf '%s suite result: %s (caller run %s)\n' "$suite" "$result" "$RUN" > "$RUNNER_TEMP/$suite-result.txt"
+              GH_TOKEN="$ISSUES_TOKEN" scripts/report-failure.sh "$suite" all "$RUNNER_TEMP/$suite-result.txt" || true
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "backend: $BACKEND_RESULT / frontend: $FRONTEND_RESULT"
+            exit 1
+          fi

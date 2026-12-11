@@ -1,0 +1,28 @@
+name: tidy
+
+# Runs delete themselves: when a `run` workflow finishes, this deletes
+# that run, then deletes its own earlier completed runs. The Actions tab
+# stays empty (at most the latest tidy run), so a public repo shows no
+# run history, timing, or counts for anyone browsing later.
+
+on:
+  workflow_run:
+    workflows: [run]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  tidy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          DONE: ${{ github.event.workflow_run.id }}
+        run: |
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$DONE" > /dev/null 2>&1 || true
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tidy.yml/runs?status=completed" --jq '.workflow_runs[].id'); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$id" > /dev/null 2>&1 || true
+          done
