@@ -2,10 +2,13 @@
 # Files the failing-test details as an issue in the PRIVATE source repo,
 # so nothing about the failure is printed in this public repo's logs.
 # Usage: report-failure.sh <suite> <shard> <logfile>
-# Needs: GH_TOKEN (fine-grained token on the source repo ONLY, with
-#        Issues: Read and write and Statuses: Read and write),
+# Needs: GH_TOKEN (GitHub App installation token, issues: write on the
+#        source repo ONLY),
 #        SOURCE_REPO (owner/name of the private source repo),
 #        TEST_SHA (the commit that was tested).
+# Called by the report job in run.yml. The shard jobs hold no write
+# token, so the file passed in is the report job's own per-suite result
+# summary, not raw test output (raw output never leaves the runner).
 set -uo pipefail
 
 SUITE="${1:?suite required}"
@@ -16,7 +19,12 @@ LOG="${3:?log file required}"
 # assertion errors and stack tops. Capped so the issue stays readable.
 DETAILS="$(grep -E "FAILURE|AssertionError|expected|Tests run:.*(Failures: [1-9]|Errors: [1-9])|●.*›|✕" "$LOG" | head -60 || true)"
 if [ -z "$DETAILS" ]; then
-  DETAILS="(no failure lines extracted — the run may have failed before tests started; check the private repo's own CI for this commit)"
+  # No classic failure lines (e.g. the caller passed a short result
+  # summary instead of raw test output): file the file's own content.
+  DETAILS="$(head -60 "$LOG" || true)"
+fi
+if [ -z "$DETAILS" ]; then
+  DETAILS="(no details available — the run may have failed before tests started; check the private repo's own CI for this commit)"
 fi
 
 SHORT_SHA="$(printf '%s' "${TEST_SHA:-unknown}" | cut -c1-8)"
