@@ -15,6 +15,9 @@
 #                          plainly; in this log the only long-lived
 #                          connection is the test datasource.)
 #   compilation            The build failed before tests could run.
+#   vm-crash               The test JVM (or the Maven JVM itself) died
+#                          before producing a summary: forked-VM death,
+#                          OOM, wrapper/JVM startup failure.
 #   test-execution         A test summary exists but the run still
 #                          exited non-zero: tests ran and failed.
 #   unknown                None of the above matched.
@@ -30,6 +33,8 @@ elif grep -Eq "PSQLException|JDBCConnectionException|Connection refused|FATAL:" 
   category="database-connection"
 elif grep -Eq "COMPILATION ERROR|cannot find symbol|Compilation failure" "$LOG" 2>/dev/null; then
   category="compilation"
+elif grep -Eq "terminated without properly saying goodbye|Could not find or load main class|Could not create the Java Virtual Machine|OutOfMemoryError|corrupted STDOUT|^Killed" "$LOG" 2>/dev/null; then
+  category="vm-crash"
 else
   case "$SUITE" in
     backend)  AGG='^\[(INFO|ERROR|WARNING)\] Tests run:|^Tests run:' ;;
