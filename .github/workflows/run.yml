@@ -24,6 +24,25 @@ name: run
 # Tokens: only the check and report jobs mint App tokens (one repo, one
 # permission each). The shard jobs, which run the source's code, hold only
 # the read-only deploy key from the build-host environment.
+#
+# Failure hardening (added after three runs where every backend shard
+# failed together while the source repo's own CI passed the same
+# commits — a shared upstream step dying, invisible in quiet logs):
+#   - A shard that exits non-zero with NO test summary in its captured
+#     log died before or during setup, not in a test: it is retried
+#     exactly once. A shard that produced a summary is never retried —
+#     a real test result stands.
+#   - On a shard's final failure the Work step prints one line,
+#     "failure-category: X" (dependency-resolution, database-connection,
+#     compilation, test-execution or unknown), scanned from the captured
+#     log by scripts/failure-category.sh. Only the category word is
+#     printed, never a log line or a test name.
+#   - The report job classifies each failed suite from this run's own
+#     shard logs (scripts/classify-suite.sh): it posts state "error"
+#     when a failed shard produced no summary (infrastructure) and
+#     "failure" when tests ran and failed, and files the kind and
+#     category in the private issue. Status descriptions keep the
+#     "<word>; run <caller run id>" format the source side matches on.
 
 on:
   repository_dispatch:
@@ -148,9 +167,21 @@ jobs:
           SPRING_DATASOURCE_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
         run: |
           set +e
-          bash ../.builder/scripts/backend-shard.sh "${{ matrix.shard }}" "$SHARD_COUNT" > "$RUNNER_TEMP/backend-output.log" 2>&1
+          LOG="$RUNNER_TEMP/backend-output.log"
+          bash ../.builder/scripts/backend-shard.sh "${{ matrix.shard }}" "$SHARD_COUNT" > "$LOG" 2>&1
           code=$?
-          grep -E "^\[(INFO|ERROR|WARNING)\] Tests run:|^Tests run:" "$RUNNER_TEMP/backend-output.log" | tail -1 || true
+          # No test summary at all means the shard died before or during
+          # setup (checkout, Postgres, dependency download), not in a
+          # test: retry exactly once. With a summary, never retry.
+          if [ "$code" -ne 0 ] && ! grep -Eq "^\[(INFO|ERROR|WARNING)\] Tests run:|^Tests run:" "$LOG"; then
+            echo "backend shard ${{ matrix.shard }}: no test summary on first attempt, retrying once"
+            bash ../.builder/scripts/backend-shard.sh "${{ matrix.shard }}" "$SHARD_COUNT" > "$LOG" 2>&1
+            code=$?
+          fi
+          grep -E "^\[(INFO|ERROR|WARNING)\] Tests run:|^Tests run:" "$LOG" | tail -1 || true
+          if [ "$code" -ne 0 ]; then
+            bash ../.builder/scripts/failure-category.sh backend "$LOG" || true
+          fi
           echo "backend shard ${{ matrix.shard }} finished with exit code $code"
           exit "$code"
 
@@ -180,6 +211,12 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_KEY }}
           persist-credentials: false
 
+      - name: Check out this repo (for the scripts)
+        uses: actions/checkout@v4
+        with:
+          path: .builder
+          persist-credentials: false
+
       - name: Set up Node 22
         uses: actions/setup-node@v4
         with:
@@ -198,10 +235,21 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=4096
         run: |
           set +e
-          npm test -- --ci --maxWorkers=2 --shard=$(( ${{ matrix.shard }} + 1 ))/${{ env.SHARD_COUNT }} > "$RUNNER_TEMP/frontend-output.log" 2>&1
+          LOG="$RUNNER_TEMP/frontend-output.log"
+          npm test -- --ci --maxWorkers=2 --shard=$(( ${{ matrix.shard }} + 1 ))/${{ env.SHARD_COUNT }} > "$LOG" 2>&1
           code=$?
-          grep -E "^Tests:" "$RUNNER_TEMP/frontend-output.log" | tail -1 || true
-          [ "$code" -ne 0 ] && { grep -E "^\s+● " "$RUNNER_TEMP/frontend-output.log" | sort -u | head -10 || true; }
+          # Same rule as the backend: no "Tests:" summary means Jest
+          # never got to report (install/startup death), so retry
+          # exactly once; with a summary the result stands.
+          if [ "$code" -ne 0 ] && ! grep -Eq "^Tests:" "$LOG"; then
+            echo "frontend shard ${{ matrix.shard }}: no test summary on first attempt, retrying once"
+            npm test -- --ci --maxWorkers=2 --shard=$(( ${{ matrix.shard }} + 1 ))/${{ env.SHARD_COUNT }} > "$LOG" 2>&1
+            code=$?
+          fi
+          grep -E "^Tests:" "$LOG" | tail -1 || true
+          if [ "$code" -ne 0 ]; then
+            bash ../.builder/scripts/failure-category.sh frontend "$LOG" || true
+          fi
           echo "frontend shard ${{ matrix.shard }} finished with exit code $code"
           exit "$code"
 
@@ -210,6 +258,14 @@ jobs:
     if: always() && needs.check.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Job-level permissions REPLACE the workflow-level ones for this
+    # job: contents: read for the checkout, actions: read so the
+    # Classify step can read THIS run's shard job logs with the repo's
+    # own GITHUB_TOKEN. The App tokens below stay single-purpose
+    # (statuses / issues on the source repo) exactly as before.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Target
         id: target
@@ -247,8 +303,44 @@ jobs:
           repositories: ${{ steps.target.outputs.name }}
           permission-issues: write
 
+      # Classification: a failed suite is only a TEST failure if its
+      # failed shards actually produced test summaries. This step reads
+      # this run's shard job logs from this repo's own Actions API —
+      # they hold only the quiet public lines (summaries, retry notes,
+      # category and exit-code lines), never raw test output — and
+      # writes one classification file per failed suite for the Result
+      # step. It must never block reporting: continue-on-error, and if
+      # anything here fails the Result step falls back to the raw job
+      # results, exactly the pre-hardening behaviour.
+      - name: Classify
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKEND_RESULT: ${{ needs.backend.result }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/shard-logs/backend" "$RUNNER_TEMP/shard-logs/frontend"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > "$RUNNER_TEMP/jobs.json" 2>/dev/null
+          for suite in backend frontend; do
+            if [ "$suite" = backend ]; then result="$BACKEND_RESULT"; else result="$FRONTEND_RESULT"; fi
+            [ "$result" = "success" ] && continue
+            [ -s "$RUNNER_TEMP/jobs.json" ] || continue
+            while IFS=$'\t' read -r job_id job_name; do
+              shard="${job_name##* }"
+              for attempt in 1 2 3; do
+                gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" > "$RUNNER_TEMP/shard-logs/$suite/$shard.log" 2>/dev/null && break
+                sleep 10
+              done
+            done < <(jq -r --arg suite "$suite" '.jobs[] | select(.name | test("^" + $suite + " shard [0-9]+$")) | [.id, .name] | @tsv' "$RUNNER_TEMP/jobs.json")
+            bash scripts/classify-suite.sh "$suite" "$result" "$RUNNER_TEMP/shard-logs/$suite" > "$RUNNER_TEMP/$suite-classification.txt" || true
+          done
+
       # Each suite reports its own result; descriptions end with the
       # caller's run id so the source side matches only its own result.
+      # The posted word is the classification when there is one:
+      # "success" and "failure" read exactly as before, while an
+      # infrastructure failure posts "error" instead of "failure".
       - name: Result
         env:
           GH_TOKEN: ${{ steps.token-statuses.outputs.token }}
@@ -257,15 +349,23 @@ jobs:
           BACKEND_RESULT: ${{ needs.backend.result }}
           FRONTEND_RESULT: ${{ needs.frontend.result }}
         run: |
-          bash scripts/post-status.sh "$BACKEND_CONTEXT" "$BACKEND_RESULT" "$BACKEND_RESULT; run $RUN"
-          bash scripts/post-status.sh "$FRONTEND_CONTEXT" "$FRONTEND_RESULT" "$FRONTEND_RESULT; run $RUN"
           failed=0
           for suite in backend frontend; do
-            if [ "$suite" = backend ]; then result="$BACKEND_RESULT"; else result="$FRONTEND_RESULT"; fi
+            if [ "$suite" = backend ]; then result="$BACKEND_RESULT"; context="$BACKEND_CONTEXT"; else result="$FRONTEND_RESULT"; context="$FRONTEND_CONTEXT"; fi
+            state="$result"
+            kind=""
+            category=""
+            if [ "$result" != "success" ] && [ -f "$RUNNER_TEMP/$suite-classification.txt" ]; then
+              state="$(sed -n 's/^STATE=//p' "$RUNNER_TEMP/$suite-classification.txt" | head -1)"
+              kind="$(sed -n 's/^KIND=//p' "$RUNNER_TEMP/$suite-classification.txt" | head -1)"
+              category="$(sed -n 's/^CATEGORY=//p' "$RUNNER_TEMP/$suite-classification.txt" | head -1)"
+              [ -n "$state" ] || state="$result"
+            fi
+            bash scripts/post-status.sh "$context" "$state" "$state; run $RUN"
             if [ "$result" != "success" ]; then
               failed=1
               printf '%s suite result: %s (caller run %s)\n' "$suite" "$result" "$RUN" > "$RUNNER_TEMP/$suite-result.txt"
-              GH_TOKEN="$ISSUES_TOKEN" bash scripts/report-failure.sh "$suite" all "$RUNNER_TEMP/$suite-result.txt" || true
+              SUITE_KIND="$kind" FAILURE_CATEGORY="$category" GH_TOKEN="$ISSUES_TOKEN" bash scripts/report-failure.sh "$suite" all "$RUNNER_TEMP/$suite-result.txt" || true
             fi
           done
           if [ "$failed" -ne 0 ]; then
