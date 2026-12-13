@@ -33,10 +33,19 @@ name: run
 #     exactly once. A shard that produced a summary is never retried —
 #     a real test result stands.
 #   - On a shard's final failure the Work step prints one line,
-#     "failure-category: X" (dependency-resolution, database-connection,
-#     compilation, test-execution or unknown), scanned from the captured
-#     log by scripts/failure-category.sh. Only the category word is
+#     "failure-category: X" (dependency-resolution, network-fetch,
+#     database-connection, compilation, vm-crash, test-execution or
+#     unknown), scanned from the captured log by
+#     scripts/failure-category.sh. Only the category word is
 #     printed, never a log line or a test name.
+#   - The Maven distribution is cached across runs: the wrapper
+#     downloads it into ~/.m2/wrapper, which the setup-java dependency
+#     cache does not cover, so without this every shard's first build
+#     step is a cold download of the full distribution. Backend shard
+#     starts are staggered by shard index, and the no-summary retry
+#     first waits a jittered 45-90s, so simultaneous shards do not
+#     fetch — or re-fetch inside the same rate-limit window — in the
+#     same second.
 #   - The report job classifies each failed suite from this run's own
 #     shard logs (scripts/classify-suite.sh): it posts state "error"
 #     when a failed shard produced no summary (infrastructure) and
@@ -130,6 +139,9 @@ jobs:
         env:
           SOURCE: ${{ secrets.SOURCE_REPO }}
         run: |
+          # Stagger shard starts (0s / 30s / 60s by index) so the
+          # shards do not all reach the network in the same second.
+          sleep $(( ${{ matrix.shard }} * 30 ))
           SHA=$(jq -r '.client_payload.sha' "$GITHUB_EVENT_PATH")
           for v in "$SHA" "${SOURCE%/*}" "${SOURCE#*/}"; do echo "::add-mask::$v"; done
 
@@ -146,6 +158,18 @@ jobs:
         with:
           path: .builder
           persist-credentials: false
+
+      # setup-java's cache covers ~/.m2/repository only. The wrapper
+      # downloads the Maven distribution itself into ~/.m2/wrapper;
+      # cache that too, keyed on the wrapper properties, so shards do
+      # not download the full distribution on every run.
+      - name: Cache the Maven distribution
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/wrapper
+          key: maven-wrapper-${{ runner.os }}-${{ hashFiles('backend/.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: |
+            maven-wrapper-${{ runner.os }}-
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
@@ -175,6 +199,10 @@ jobs:
           # test: retry exactly once. With a summary, never retry.
           if [ "$code" -ne 0 ] && ! grep -Eq "^\[(INFO|ERROR|WARNING)\] Tests run:|^Tests run:" "$LOG"; then
             echo "backend shard ${{ matrix.shard }}: no test summary on first attempt, retrying once"
+            # Wait a jittered 45-90s first: the usual cause of a
+            # summary-less death is a rate-limited or reset download,
+            # and an immediate retry lands inside the same window.
+            sleep $(( RANDOM % 46 + 45 ))
             bash ../.builder/scripts/backend-shard.sh "${{ matrix.shard }}" "$SHARD_COUNT" > "$LOG" 2>&1
             code=$?
           fi
