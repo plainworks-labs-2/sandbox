@@ -10,6 +10,15 @@
 #
 # Categories, in the order they are checked:
 #   dependency-resolution  Maven could not resolve/download artifacts.
+#   network-fetch          A fetch died before the build could start:
+#                          a rate-limited, reset or timed-out download
+#                          (the Maven distribution download prints
+#                          wget/curl-style errors), a proxy tunnel
+#                          failure, a failed archive unpack, or no
+#                          space left on device while unpacking.
+#                          Checked before database-connection so a
+#                          download tool's "Connection refused" line is
+#                          not mistaken for a database failure.
 #   database-connection    Postgres/JDBC connection failures. (The
 #                          "Connection refused" signature is matched
 #                          plainly; in this log the only long-lived
@@ -29,6 +38,8 @@ LOG="${2:?log file required}"
 category="unknown"
 if grep -Eq "Could not resolve dependencies|Failed to read artifact descriptor|Non-resolvable|Could not transfer artifact" "$LOG" 2>/dev/null; then
   category="dependency-resolution"
+elif grep -Eq "ERROR 429|Failed to fetch|Connection timed out|Connection reset|Failed to unzip|ZipException|No space left on device|Unable to tunnel through proxy|wget:|curl:" "$LOG" 2>/dev/null; then
+  category="network-fetch"
 elif grep -Eq "PSQLException|JDBCConnectionException|Connection refused|FATAL:" "$LOG" 2>/dev/null; then
   category="database-connection"
 elif grep -Eq "COMPILATION ERROR|cannot find symbol|Compilation failure" "$LOG" 2>/dev/null; then
