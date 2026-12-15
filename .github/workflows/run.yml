@@ -17,7 +17,10 @@ name: run
 #     passed between jobs (GitHub drops job outputs that contain masked
 #     values).
 #   - Test output stays in a file on the runner; the log shows one summary
-#     line per shard.
+#     line per shard. Exception (added Dec 14, 2026, after a shard failed
+#     1-in-706 with no way to name the test): on a backend shard's final
+#     failure, the Work step also prints the failing tests' names and
+#     assertion lines from the surefire reports.
 #   - Statuses are posted without a target_url; finished successful runs
 #     are deleted by tidy.yml.
 #
@@ -36,8 +39,10 @@ name: run
 #     "failure-category: X" (dependency-resolution, network-fetch,
 #     database-connection, compilation, vm-crash, test-execution or
 #     unknown), scanned from the captured log by
-#     scripts/failure-category.sh. Only the category word is
-#     printed, never a log line or a test name.
+#     scripts/failure-category.sh. The category word is printed, and —
+#     since Dec 14, 2026 — the failing tests' names and assertion lines
+#     too (see the Work step); a count-only failure proved impossible
+#     to act on.
 #   - The Maven distribution is cached across runs: the wrapper
 #     downloads it into ~/.m2/wrapper, which the setup-java dependency
 #     cache does not cover, so without this every shard's first build
@@ -209,6 +214,16 @@ jobs:
           grep -E "^\[(INFO|ERROR|WARNING)\] Tests run:|^Tests run:" "$LOG" | tail -1 || true
           if [ "$code" -ne 0 ]; then
             bash ../.builder/scripts/failure-category.sh backend "$LOG" || true
+            # Name the failing tests: print each failing surefire
+            # report's failure sections (test name + assertion lines,
+            # stack frames trimmed) so a failed shard's job log says
+            # WHAT failed, not only that something did.
+            for f in target/surefire-reports/*.txt; do
+              [ -f "$f" ] || continue
+              grep -q "<<< \(FAILURE\|ERROR\)!" "$f" || continue
+              echo "--- failing tests: $f"
+              awk '/<<< (FAILURE|ERROR)!/ { show=1; n=0 } show { if ($0 ~ /^\t/) { show=0; next } print; if (++n >= 12) show=0 }' "$f" || true
+            done
           fi
           echo "backend shard ${{ matrix.shard }} finished with exit code $code"
           exit "$code"
