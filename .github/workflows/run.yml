@@ -127,7 +127,7 @@ jobs:
         shard: [0, 1, 2]
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_DB: ${{ secrets.CI_POSTGRES_DB }}
           POSTGRES_USER: ${{ secrets.CI_POSTGRES_USER }}
