@@ -1,0 +1,15 @@
+name: mirror-postgres
+on: workflow_dispatch
+permissions:
+  packages: write
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Pull, tag, push
+        run: |
+          docker pull public.ecr.aws/docker/library/postgres:16
+          docker tag public.ecr.aws/docker/library/postgres:16 ghcr.io/plainworks-labs-2/postgres:16
+          docker push ghcr.io/plainworks-labs-2/postgres:16
