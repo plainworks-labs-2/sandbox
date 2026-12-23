@@ -64,6 +64,7 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 env:
   BACKEND_CONTEXT: org/backend-test
@@ -127,7 +128,10 @@ jobs:
         shard: [0, 1, 2]
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: ghcr.io/plainworks-labs-2/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_DB: ${{ secrets.CI_POSTGRES_DB }}
           POSTGRES_USER: ${{ secrets.CI_POSTGRES_USER }}
